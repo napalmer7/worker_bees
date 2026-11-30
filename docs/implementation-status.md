@@ -1,6 +1,6 @@
 # Implementation status
 
-Python investigation, planning, and agent assistance, November 14, 2026.
+Python investigation, planning, and agent assistance, November 30, 2026.
 
 ## Implemented
 
@@ -49,13 +49,17 @@ Python investigation, planning, and agent assistance, November 14, 2026.
 - Configurable models/credential environment variables, offline/dry-run preflight, and a full mocked
   dual-provider spot check. No live API call was made during implementation; no new migration/tool.
 
+- Operator-attested stale-run recovery with supervisor lifetime locks, observation checks,
+  matching-lease invalidation, atomic audit records, and one-successor controlled restart using
+  a higher lease generation and fresh workspace. Legacy rows without locks fail closed.
+
 ## Next
 
 1. Extend the curated evaluation set and measure results against text-search investigation.
 2. Validate a selected desktop MCP host; the SDK-client stdio path is already tested.
 3. Evaluate model/human-authored plan quality against representative feature requests.
 4. Add isolated/cooperative capabilities, action policy, controlled patch application/validation,
-   and safe supervisor recovery/restart. The local bridge and two proposal providers are implemented.
+   and unattended supervisor recovery/restart. The local bridge and two proposal providers are implemented.
    Assignment approval, leases, and operator per-run execution consent are implemented;
    general agent action policy and integration/release approval remain future work.
 

@@ -1,6 +1,6 @@
 # Python foundation decisions
 
-Status: Python investigation, local MCP, planning, and agent assistance, November 14, 2026.
+Status: Python investigation, local MCP, planning, and agent assistance, November 30, 2026.
 
 ## Scope
 
@@ -154,7 +154,12 @@ renews its lease, captures bounded output, and observes cancellation/context los
 results never change Task lifecycle or certify criteria. MCP exposes read-only inspection only.
 Run updates preserve cancellation intent. Abrupt supervisor failure is fail-closed for new managed
 launches and requires operator reconciliation; no stored PID is adopted/signalled. Group signalling
-is not containment, and external effects are not fenced per action. See local-workers.md.
+is not containment, and external effects are not fenced per action. Local lifetime locks now prevent
+operator recovery while a supervisor still owns the run. Explicit operator cleanup attestation can
+reconcile a stale run and invalidate its matching lease. Controlled restarts require a higher
+lease generation and fresh workspace, with one successor and durable lineage per attempt. Existing
+schema-6 JSON records remain readable; legacy runs without locks cannot use this recovery path.
+This is not automated process cleanup or distributed fencing. See local-workers.md.
 
 ## One-shot AI proposals
 

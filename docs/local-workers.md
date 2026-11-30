@@ -140,7 +140,7 @@ group cleanup finishes, keeping the owned child PID reserved during signalling. 
 interruption cleanup path. Stored PIDs are never adopted or signalled by another CLI process.
 
 Run states include starting, running, exited, failed, cancelled, timed_out, lease_lost, output_limit,
-interrupted, supervision_failed, and stop_unconfirmed. active remains true if direct-child cleanup
+interrupted, supervision_failed, stop_unconfirmed, and reconciled. active remains true if direct-child cleanup
 cannot be confirmed, preventing another managed run for that task. Concurrent duplicate runs are
 also rejected. Run inspection includes last-observed age and needs_reconciliation for stale active
 records; it always says process_liveness_verified=false. PID/heartbeat history is not an independent
@@ -158,13 +158,86 @@ SQLite/OS/filesystem actions are not one atomic transaction. If the supervisor i
 the host crashes, or final state cannot be saved, a worker may remain and an active row may be stale.
 The system fails closed for additional managed launches; it does not automatically restart, adopt,
 kill stored PIDs, or clear that row. The operator must reconcile actual processes/artifacts before
-manual state repair. Safe automated reconciliation/recovery is a separate next slice.
+using the explicit recovery command below. Unattended recovery remains future work.
 
 Lease observation/renewal happens on the supervision loop, not before every action the child takes.
 Clock assumptions and possible database-lock delays still apply. A local worker can therefore make
 an effect between revocation/expiry and detection. Stronger fencing of external effects requires a
 cooperative capability adapter or isolated execution service. Per-tool action policy, container
-isolation, provider integration, recovery/restart, and evidence-backed completion remain future work.
+isolation, automatic recovery/restart, and evidence-backed completion remain future work.
 
 See [OpenAI/Gemini workers](ai-provider-workers.md) for the first one-shot proposal adapters,
 explicit source context, dry runs, limits, and offline provider demonstrations.
+
+
+## Recover an interrupted run
+
+Recovery is an explicit operator attestation of process cleanup. It does not discover, adopt, or
+signal stored PIDs. First inspect the run with `get-worker-run RUN_ID --db STATE_DB`. Preserve its
+artifacts and independently stop/check the supervisor and all worker descendants using your host's
+process management. A PID in the record may have been reused; never blindly kill it. Descendants
+may have escaped the process group. If cleanup is uncertain, leave the run active and do not retry.
+
+After confirming cleanup, create a recovery request. Replace the run ID and timestamp with values
+from the latest inspection and record what was checked:
+
+```json
+{
+  "run_id": "RUN_ID",
+  "expected_observed_at_ms": 1234567890000,
+  "confirmed_processes_stopped": true,
+  "reason": "Checked supervisor and worker descendants; all have stopped. Artifacts retained."
+}
+```
+
+```bash
+uv run worker-bees recover-worker-run recovery.json --db STATE_DB
+```
+
+The command rejects recent observations (within three heartbeat intervals, minimum five seconds),
+clock rollback, changed observations, inactive rows, missing locks, and a lock held by a live
+supervisor. A process suspension or delayed heartbeat alone cannot authorize recovery. Runs created
+by this version hold a local POSIX advisory lock before authorization is committed and through the
+final outcome transaction. Lock files must remain beside the database in `STATE_DB.worker-locks`;
+never delete, replace, or copy them while supervisors may exist. Use one trusted local filesystem
+and host for the database, locks, and runtime. These locks do not contain worker descendants or
+support distributed supervision. Legacy rows without a lifetime lock fail closed and need separate
+operator investigation/state repair; there is no force-recovery switch.
+
+On success, the run becomes inactive with status `reconciled`, its previous status and operator
+request are retained, and its matching lease is invalidated atomically with audit events. A newer
+reservation is preserved. Recovery never invents an exit code or changes `leader_reaped`, task
+status, acceptance, or process-liveness verification. The operator's cleanup confirmation is the
+authority for descendants stopping, not a machine proof. Concurrent/replayed recovery cannot clear
+a different or already-recovered attempt.
+
+## Authorize a controlled restart
+
+A restart is a new operator-authorized run, not resumption of the old process. After a terminal or
+reconciled run, release its old reservation if still open, claim a higher lease generation using
+`claim-task`, and prepare a **new** workspace using that credential context. Approval, freshness,
+dependencies, profile checks, and exact checkout checks still apply. Review prior outputs before
+retrying; effects outside the checkout cannot be rolled back automatically.
+
+```bash
+uv run worker-bees prepare-workspace new-context.json NEW_WORKSPACE --db STATE_DB
+uv run worker-bees restart-worker-run RUN_ID new-context.json NEW_WORKSPACE operator-profile.json --db STATE_DB
+```
+
+The new run retains `restart_of`, a new run ID/artifact directory, and an authorization event.
+Only one direct restart per attempt is accepted, even if it finishes quickly. To retry again,
+inspect and restart the latest attempt with another new lease/workspace. Active attempts block
+restart. The existing `run-worker` command remains a separately authorized invocation; it does not
+claim restart lineage or bypass the one-active-run constraint. No daemon, automatic retry loop,
+or MCP launch/recovery/restart mutation is introduced. JSON additions are backward compatible
+with existing schema-6 rows; no database migration is required.
+
+Spot-check the new-lease/fresh-workspace restart with:
+
+```bash
+uv run python scripts/spot_check.py --workers
+uv run pytest tests/test_worker_recovery.py -q
+```
+
+The focused suite also kills a real test supervisor, stops its test worker, reconciles through the
+CLI, and starts a new attempt. It uses local deterministic workers and no provider credentials.

@@ -8,16 +8,24 @@ import sqlite3
 import stat
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, BinaryIO
 
 from worker_bees.lease_models import LeaseContext, RenewRequest
-from worker_bees.lease_state import now_ms
+from worker_bees.lease_state import invalidate_lease, load_lease, now_ms
 from worker_bees.leases import Leases
 from worker_bees.models import Index
 from worker_bees.storage import Store
-from worker_bees.worker_models import RunStatus, WorkerProfile, WorkerRun, WorkerRunInspection
+from worker_bees.worker_models import (
+    RecoveryRecord,
+    RecoveryRequest,
+    RunStatus,
+    WorkerProfile,
+    WorkerRun,
+    WorkerRunInspection,
+)
 from worker_bees.workspaces import TaskBrief, WorkspaceManifest, Workspaces, entries, git
 
 
@@ -44,6 +52,33 @@ def read_profile(path: Path) -> tuple[WorkerProfile, str]:
     if any(name.startswith(("GIT_", "WORKER_BEES_")) for name in profile.inherit_environment):
         raise ValueError("reserved Git/Worker Bees environment overrides cannot be inherited")
     return profile, hashlib.sha256(raw).hexdigest()
+
+
+@contextmanager
+def supervision_guard(database: Path, run_id: str, *, create: bool = False) -> Iterator[None]:
+    """Local supervisor lifetime lock. Never unlink locks or signal persisted process IDs."""
+    if os.name != "posix":
+        raise ValueError("worker recovery requires local POSIX file locks")
+    import fcntl
+
+    directory = database.with_name(database.name + ".worker-locks")
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink() or not directory.is_dir():
+        raise ValueError("supervision lock directory is missing or unsafe")
+    path = directory / hashlib.sha256(run_id.encode()).hexdigest()
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    descriptor = os.open(path, flags | (os.O_CREAT if create else 0), 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            raise ValueError("supervision lock must be a regular file")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError("worker supervisor still holds its lifetime lock") from error
+        yield
+    finally:
+        os.close(descriptor)
 
 
 class Workers:
@@ -115,6 +150,58 @@ class Workers:
                 self.store.event(connection, run_id, "worker_cancel_requested", "local_operator")
             return record
 
+    def recover(self, request: RecoveryRequest) -> WorkerRun:
+        """Record operator-confirmed cleanup, not machine-verified process death or acceptance."""
+        if not self.store.writable:
+            raise ValueError("worker recovery requires operator write access")
+        if not request.reason.strip():
+            raise ValueError("recovery reason must not be blank")
+        with self.store.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            record = self._load(connection, request.run_id)
+            if not record.active:
+                raise ValueError("worker run is already inactive")
+            if record.observed_at_ms != request.expected_observed_at_ms:
+                raise ValueError("worker observation changed; inspect it again before recovery")
+            observed = now_ms()
+            if observed - record.observed_at_ms <= max(5, record.heartbeat_seconds * 3) * 1000:
+                raise ValueError("worker observation is recent or clock moved backwards")
+            if not record.supervision_lock:
+                raise ValueError(
+                    "legacy run has no lifetime lock; automatic recovery is unavailable"
+                )
+            with supervision_guard(self.store.path, record.id):
+                record = record.model_copy(
+                    update={
+                        "status": "reconciled",
+                        "active": False,
+                        "finished_at_ms": observed,
+                        "observed_at_ms": observed,
+                        "recovery": RecoveryRecord(
+                            recovered_at_ms=observed,
+                            previous_status=record.status,
+                            request=request,
+                        ),
+                    }
+                )
+                # Revoke only this run's lease, never an unrelated newer reservation.
+                task = f"{record.plan_id}:{record.task_id}"
+                lease = load_lease(connection, task)
+                if (
+                    lease
+                    and lease.id == record.lease_id
+                    and lease.generation == record.lease_generation
+                ):
+                    if invalidate_lease(connection, task):
+                        self.store.event(
+                            connection, task, "worker_recovery_lease_invalidated", "local_operator"
+                        )
+                self._save(connection, record)
+                self.store.event(connection, record.id, "worker_reconciled", "local_operator")
+                # Commit while holding the lock, including lease invalidation and event.
+                connection.commit()
+                return record
+
     def _workspace(self, root: Path, brief: TaskBrief, request: LeaseContext) -> WorkspaceManifest:
         manifest = WorkspaceManifest.model_validate_json(
             bounded_file(root / "manifest.json", 16_384)
@@ -177,6 +264,8 @@ class Workers:
         workspace: Path,
         profile_path: Path,
         on_authorized: Callable[[WorkerRun], None] | None = None,
+        *,
+        restart_of: str | None = None,
     ) -> WorkerRun:
         if not self.store.writable:
             raise ValueError("worker execution requires explicit operator write access")
@@ -192,40 +281,71 @@ class Workers:
         if profile_path.is_relative_to(root):
             raise ValueError("operator worker profile must be outside the workspace bundle")
         profile, profile_hash = read_profile(profile_path)
-        with self.store.connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            brief = self.workspaces._brief(connection, request)
-            manifest = self._workspace(root, brief, request)
-            record = WorkerRun(
-                plan_id=request.plan_id,
-                task_id=request.task_id,
-                snapshot_id=brief.snapshot.id,
-                base_revision=brief.snapshot.commit,
-                workspace_id=manifest.id,
-                workspace=str(root),
-                lease_id=request.lease_id,
-                lease_generation=request.generation,
-                owner=request.owner,
-                profile_id=profile.id,
-                profile_sha256=profile_hash,
-                directory="",
-                supervisor_pid=os.getpid(),
-                started_at_ms=now_ms(),
-                observed_at_ms=now_ms(),
-                heartbeat_seconds=profile.heartbeat_seconds,
-            )
-            record = record.model_copy(update={"directory": str(root / "runs" / record.id)})
-            try:
-                connection.execute(
-                    "INSERT INTO worker_runs(id, task_id, active, payload) VALUES (?, ?, 1, ?)",
-                    (record.id, f"{request.plan_id}:{request.task_id}", record.model_dump_json()),
+        with ExitStack() as locks:
+            with self.store.connect() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if restart_of is not None:
+                    previous = self._load(connection, restart_of)
+                    successor = connection.execute(
+                        "SELECT id FROM worker_runs "
+                        "WHERE json_extract(payload, '$.restart_of') = ? LIMIT 1",
+                        (restart_of,),
+                    ).fetchone()
+                    if successor:
+                        raise ValueError("previous run already has a restart; inspect that attempt")
+                    if previous.active:
+                        raise ValueError(
+                            "previous worker run is active; reconcile/stop it before restart"
+                        )
+                    if (previous.plan_id, previous.task_id) != (request.plan_id, request.task_id):
+                        raise ValueError("restart must target the same plan and task")
+                    if request.generation <= previous.lease_generation:
+                        raise ValueError("restart requires a newly claimed lease generation")
+                    if str(root) == previous.workspace:
+                        raise ValueError("restart requires a fresh workspace")
+                brief = self.workspaces._brief(connection, request)
+                manifest = self._workspace(root, brief, request)
+                record = WorkerRun(
+                    plan_id=request.plan_id,
+                    task_id=request.task_id,
+                    snapshot_id=brief.snapshot.id,
+                    base_revision=brief.snapshot.commit,
+                    workspace_id=manifest.id,
+                    workspace=str(root),
+                    lease_id=request.lease_id,
+                    lease_generation=request.generation,
+                    owner=request.owner,
+                    profile_id=profile.id,
+                    profile_sha256=profile_hash,
+                    directory="",
+                    supervision_lock=True,
+                    restart_of=restart_of,
+                    supervisor_pid=os.getpid(),
+                    started_at_ms=now_ms(),
+                    observed_at_ms=now_ms(),
+                    heartbeat_seconds=profile.heartbeat_seconds,
                 )
-            except sqlite3.IntegrityError as error:
-                raise ValueError(
-                    "task already has an active worker run; inspect it before retrying"
-                ) from error
-            self.store.event(connection, record.id, "worker_run_authorized", "local_operator")
-        return self._supervise(record, request, profile, brief, on_authorized)
+                record = record.model_copy(update={"directory": str(root / "runs" / record.id)})
+                locks.enter_context(supervision_guard(self.store.path, record.id, create=True))
+                try:
+                    connection.execute(
+                        "INSERT INTO worker_runs(id, task_id, active, payload) VALUES (?, ?, 1, ?)",
+                        (
+                            record.id,
+                            f"{request.plan_id}:{request.task_id}",
+                            record.model_dump_json(),
+                        ),
+                    )
+                except sqlite3.IntegrityError as error:
+                    raise ValueError(
+                        "task already has an active worker run; inspect it before retrying"
+                    ) from error
+                self.store.event(connection, record.id, "worker_run_authorized", "local_operator")
+                if restart_of is not None:
+                    self.store.event(
+                        connection, record.id, "worker_restart_authorized", "local_operator"
+                    )
+            return self._supervise(record, request, profile, brief, on_authorized)
 
     def _supervise(
         self,

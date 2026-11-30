@@ -19,30 +19,6 @@ from worker_bees.storage import Store
 from worker_bees.workers import Workers
 
 
-@pytest.fixture
-def runtime(assignment, tmp_path):
-    root, database, index, workspaces, request, approval, _ = assignment()
-    workspace = tmp_path / "workspace"
-    workspaces.prepare(request, workspace)
-    workers = Workers(Store(database, writable=True), index)
-
-    def profile(script, **options):
-        path = tmp_path / "operator-profile.json"
-        value = {
-            "id": "test-worker",
-            "argv": [sys.executable, "-c", script],
-            "timeout_seconds": 5,
-            "heartbeat_seconds": 1,
-            "lease_ttl_seconds": 180,
-            "terminate_grace_seconds": 1,
-            "max_output_bytes": 1024,
-        } | options
-        path.write_text(json.dumps(value))
-        return path
-
-    return root, database, index, workers, workspace, request, approval, profile
-
-
 def wait_started(workers, ids):
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:

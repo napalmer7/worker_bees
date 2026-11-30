@@ -38,7 +38,22 @@ RunStatus = Literal[
     "interrupted",
     "supervision_failed",
     "stop_unconfirmed",
+    "reconciled",
 ]
+
+
+class RecoveryRequest(Record):
+    run_id: Key
+    expected_observed_at_ms: int = Field(ge=0)
+    confirmed_processes_stopped: Literal[True]
+    reason: str = Field(min_length=1, max_length=2000)
+
+
+class RecoveryRecord(Record):
+    recovered_at_ms: int
+    previous_status: RunStatus
+    request: RecoveryRequest
+    authority: Literal["local_operator_attestation"] = "local_operator_attestation"
 
 
 class WorkerRun(Record):
@@ -59,6 +74,9 @@ class WorkerRun(Record):
     active: bool = True
     cancel_requested: bool = False
     cancel_reason: str | None = None
+    supervision_lock: bool = False
+    restart_of: str | None = None
+    recovery: RecoveryRecord | None = None
     supervisor_pid: int
     child_pid: int | None = None
     started_at_ms: int
