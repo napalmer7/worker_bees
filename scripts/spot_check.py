@@ -478,6 +478,56 @@ async def check_leases_mcp(database, policy, workspace=None, workers=False, prov
                 manifest["execution_available"] is False, "Workspace must not authorize execution"
             )
             print("PASS  Operator prepares a detached workspace and lease-bound task brief")
+        if workers:
+            # A deliberate retry uses new assignment credentials and a fresh checkout.
+            released = await client.call_tool("release_task_lease", {"request": credentials})
+            require(not released.is_error, "Release before restart failed")
+            granted = await client.call_tool(
+                "claim_task",
+                {
+                    "request": request
+                    | {
+                        "expected_lease_generation": credentials["generation"],
+                        "ttl_seconds": 180,
+                    }
+                },
+            )
+            require(not granted.is_error, "New reservation for restart failed")
+            grant = granted.structured_content
+            credentials = credentials | {
+                "lease_id": grant["lease"]["lease_id"],
+                "generation": grant["lease"]["generation"],
+                "token": grant["token"],
+            }
+            with tempfile.TemporaryDirectory(prefix="worker-bees-restart-context-") as private:
+                context_file = Path(private) / "context.json"
+                context_file.write_text(
+                    json.dumps(
+                        credentials
+                        | {
+                            "specification_sha256": request["specification_sha256"],
+                        }
+                    )
+                )
+                context_file.chmod(0o600)
+                destination = workspace / "restart-workspace"
+                cli(database, "prepare-workspace", str(context_file), str(destination))
+                restarted = cli(
+                    database,
+                    "restart-worker-run",
+                    run["id"],
+                    str(context_file),
+                    str(destination),
+                    str(profile),
+                )
+                require(
+                    restarted["status"] == "exited" and restarted["restart_of"] == run["id"],
+                    "Controlled restart failed",
+                )
+                require(
+                    not restarted["acceptance_verified"], "Restart must not establish acceptance"
+                )
+            print("PASS  Controlled restart uses fresh lease/workspace and retains history")
         released = await client.call_tool("release_task_lease", {"request": credentials})
         require(
             not released.is_error and released.structured_content["state"] == "released",

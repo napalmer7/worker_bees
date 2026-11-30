@@ -28,7 +28,8 @@ from worker_bees.planning_models import PlanProposal
 from worker_bees.queries import Investigation
 from worker_bees.specifications import read_specification
 from worker_bees.storage import Store
-from worker_bees.workers import Workers
+from worker_bees.worker_models import RecoveryRequest
+from worker_bees.workers import Workers, bounded_file
 from worker_bees.workspaces import Workspaces
 
 app = typer.Typer(no_args_is_help=True, help="Investigate committed Python code with evidence.")
@@ -420,6 +421,45 @@ def cancel_worker_run(
     with errors():
         planner = planning(db, snapshot, writable=True)
         output(Workers(planner.store, planner.index).cancel(run_id, reason))
+
+
+@app.command()
+def recover_worker_run(
+    request: Path,
+    db: DB = DEFAULT_DB,
+    snapshot: SnapshotID = None,
+) -> None:
+    """Reconcile a stale run after the operator confirms all its processes have stopped."""
+    with errors():
+        candidate = RecoveryRequest.model_validate_json(bounded_file(request, 16_384))
+        planner = planning(db, snapshot, writable=True)
+        output(Workers(planner.store, planner.index).recover(candidate))
+
+
+@app.command()
+def restart_worker_run(
+    run_id: str,
+    request: Path,
+    workspace: Path,
+    profile: Path,
+    db: DB = DEFAULT_DB,
+    snapshot: SnapshotID = None,
+) -> None:
+    """Authorize a new attempt with a new lease, fresh workspace, and explicit profile."""
+    with errors():
+        candidate = read_lease_request(request, LeaseContext)
+        planner = planning(db, snapshot, writable=True)
+        with worker_signals():
+            result = Workers(planner.store, planner.index).run(
+                candidate,
+                workspace,
+                profile,
+                restart_of=run_id,
+                on_authorized=lambda run: typer.echo(f"Authorized worker run {run.id}", err=True),
+            )
+        output(result)
+        if result.status != "exited" or result.exit_code != 0:
+            raise typer.Exit(2)
 
 
 @app.command()

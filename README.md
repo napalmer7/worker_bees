@@ -36,8 +36,8 @@ even if the working tree later changes.
 Indexing does not import or execute target code. Tracked symlinks are skipped; oversized,
 undecodable, and unparsable files make coverage partial. Source is stored locally in SQLite.
 The local MCP adapter serves an existing snapshot over stdio. Optional feature planning records
-unapproved drafts and tracked tasks. Operator-configured local worker supervision is available; model-specific adapters, approval UI,
-and release automation remain future work.
+unapproved drafts and tracked tasks. Operator-configured local worker supervision is available. Approval UI and release automation
+remain future work.
 
 ## Spot-check it
 
@@ -119,7 +119,9 @@ uv run python scripts/spot_check.py --workspaces
 
 An operator can run a fixed local worker profile under foreground supervision, with lease
 heartbeats, bounded logs, timeout, and cancellation. A successful process does not accept or
-complete its task. OpenAI and Gemini proposal adapters can now use that bridge. See [local workers](docs/local-workers.md).
+complete its task. OpenAI and Gemini proposal adapters can now use that bridge. Operator recovery
+can reconcile stale runs after confirmed process cleanup, and controlled restarts require a new
+lease and workspace. See [local workers](docs/local-workers.md).
 
 ```bash
 uv run python scripts/spot_check.py --workers
